@@ -1,100 +1,91 @@
 -- =====================================================================
---  حساب شخصی سعید — به‌روزرسانی ۳
---  عملیات‌های دومرحله‌ای (چک ↔ تراکنش، قسط ↔ تراکنش) در یک تراکنش پایگاه‌داده
+--  حساب شخصی سعید — به‌روزرسانی ۲
+--  جدول‌های «تراکنش‌های تکراری» و «چک‌ها»
 --  یک بار در Supabase → SQL Editor اجرا کنید (اجرای دوباره هم ضرری ندارد).
 -- =====================================================================
 
--- وصول/پاس شدن چک: در صورت درخواست، تراکنش هزینه/درآمد ساخته می‌شود و وضعیت چک
--- در همان تراکنش به‌روز می‌شود؛ اگر یکی شکست بخورد هیچ‌کدام اعمال نمی‌شود.
-create or replace function public.clear_cheque(
-  p_cheque_id   bigint,
-  p_date        date,
-  p_account_id  bigint,
-  p_make_tx     boolean,
-  p_category_id bigint default null
-) returns bigint language plpgsql security invoker as $$
-declare
-  v      public.cheques;
-  v_kind text;
-  v_cat  bigint;
-  v_tx   bigint;
-  v_name text;
+-- ---------- تراکنش‌های تکراری ----------
+create table if not exists public.recurring (
+  id            bigint generated always as identity primary key,
+  user_id       uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  kind          text not null check (kind in ('income','expense','transfer')),
+  amount        bigint not null check (amount > 0),
+  account_id    bigint not null references public.accounts(id) on delete cascade,
+  to_account_id bigint references public.accounts(id) on delete cascade,
+  category_id   bigint references public.categories(id) on delete set null,
+  note          text check (note is null or length(note) <= 300),
+  every_months  int  not null default 1 check (every_months between 1 and 12),
+  day_of_month  int  not null check (day_of_month between 1 and 31),   -- روز ماه شمسی
+  next_date     date not null,
+  active        boolean not null default true,
+  created_at    timestamptz not null default now()
+);
+
+-- ---------- چک‌ها ----------
+create table if not exists public.cheques (
+  id         bigint generated always as identity primary key,
+  user_id    uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  direction  text not null check (direction in ('received','issued')),  -- received = دریافتی، issued = پرداختی (صادره)
+  person     text not null check (length(person) between 1 and 80),
+  amount     bigint not null check (amount > 0),
+  due_date   date not null,
+  serial     text check (serial is null or length(serial) <= 40),
+  bank       text check (bank is null or length(bank) <= 60),
+  account_id bigint references public.accounts(id) on delete set null,
+  status     text not null default 'pending' check (status in ('pending','cleared','bounced','cancelled')),
+  cleared_date date,
+  tx_id      bigint references public.transactions(id) on delete set null,
+  note       text check (note is null or length(note) <= 300),
+  created_at timestamptz not null default now()
+);
+create index if not exists cheques_user_due_idx on public.cheques (user_id, due_date);
+
+-- ---------- امنیت ----------
+alter table public.recurring enable row level security;
+alter table public.cheques   enable row level security;
+
+do $$
+declare t text;
 begin
-  select * into v from public.cheques where id = p_cheque_id and user_id = auth.uid();
-  if not found then raise exception 'cheque not found'; end if;
-
-  v_kind := case when v.direction = 'issued' then 'expense' else 'income' end;
-  if p_make_tx then
-    v_name := case when v.direction = 'issued' then 'پرداخت چک' else 'وصول چک' end;
-    v_cat := coalesce(p_category_id, (select id from public.categories where user_id = auth.uid() and kind = v_kind and name = v_name limit 1));
-    if v_cat is null then
-      insert into public.categories (user_id, name, kind, color)
-      values (auth.uid(), v_name, v_kind, case when v_kind = 'income' then '#0d9488' else '#64748b' end)
-      returning id into v_cat;
-    end if;
-    insert into public.transactions (user_id, kind, amount, account_id, category_id, tx_date, note)
-    values (auth.uid(), v_kind, v.amount, p_account_id, v_cat, p_date,
-            'چک ' || case when v.direction = 'issued' then 'به' else 'از' end || ' ' || v.person || coalesce(' — ' || v.serial, ''))
-    returning id into v_tx;
-  end if;
-
-  update public.cheques
-     set status = 'cleared', cleared_date = p_date, tx_id = v_tx, account_id = coalesce(p_account_id, account_id)
-   where id = p_cheque_id;
-  return v_tx;
+  foreach t in array array['recurring','cheques'] loop
+    execute format('drop policy if exists "own rows" on public.%I', t);
+    execute format(
+      'create policy "own rows" on public.%I for all to authenticated
+         using (user_id = auth.uid()) with check (user_id = auth.uid())', t);
+  end loop;
 end $$;
 
--- برگرداندن چک به «در انتظار»: تراکنش وصل‌شده‌اش (در صورت وجود) حذف می‌شود
-create or replace function public.reopen_cheque(p_cheque_id bigint)
-returns void language plpgsql security invoker as $$
-declare v public.cheques;
+revoke all on public.recurring, public.cheques from anon;
+grant select, insert, update, delete on public.recurring, public.cheques to authenticated;
+grant usage, select on all sequences in schema public to authenticated;
+
+-- اتصال فقط به حساب و دسته‌های خود کاربر
+create or replace function public.check_ref_ownership() returns trigger
+language plpgsql security invoker as $$
+declare j jsonb := to_jsonb(new);
 begin
-  select * into v from public.cheques where id = p_cheque_id and user_id = auth.uid();
-  if not found then raise exception 'cheque not found'; end if;
-  if v.tx_id is not null then
-    delete from public.transactions where id = v.tx_id and user_id = auth.uid();
+  if j->>'account_id' is not null and not exists
+     (select 1 from public.accounts where id = (j->>'account_id')::bigint and user_id = new.user_id) then
+    raise exception 'invalid account';
   end if;
-  update public.cheques set status = 'pending', cleared_date = null, tx_id = null where id = p_cheque_id;
+  if j->>'to_account_id' is not null and not exists
+     (select 1 from public.accounts where id = (j->>'to_account_id')::bigint and user_id = new.user_id) then
+    raise exception 'invalid target account';
+  end if;
+  if j->>'category_id' is not null and not exists
+     (select 1 from public.categories where id = (j->>'category_id')::bigint and user_id = new.user_id) then
+    raise exception 'invalid category';
+  end if;
+  if j->>'tx_id' is not null and not exists
+     (select 1 from public.transactions where id = (j->>'tx_id')::bigint and user_id = new.user_id) then
+    raise exception 'invalid transaction';
+  end if;
+  return new;
 end $$;
 
--- پرداخت/دریافت قسط: تراکنش، وضعیت قسط و تسویه خودکار بدهی در یک تراکنش
-create or replace function public.pay_installment(
-  p_inst_id     bigint,
-  p_date        date,
-  p_account_id  bigint,
-  p_make_tx     boolean
-) returns void language plpgsql security invoker as $$
-declare
-  v     public.installments;
-  d     public.debts;
-  v_borrow boolean;
-  v_cat  bigint;
-  v_name text;
-  v_kind text;
-begin
-  select * into v from public.installments where id = p_inst_id and user_id = auth.uid();
-  if not found then raise exception 'installment not found'; end if;
-  select * into d from public.debts where id = v.debt_id and user_id = auth.uid();
-  if not found then raise exception 'debt not found'; end if;
-  v_borrow := d.direction = 'borrow';
-  v_kind   := case when v_borrow then 'expense' else 'income' end;
-
-  if p_make_tx then
-    v_name := case when v_borrow then 'اقساط و بدهی' else 'وصول طلب' end;
-    v_cat := (select id from public.categories where user_id = auth.uid() and kind = v_kind and name = v_name limit 1);
-    if v_cat is null then
-      insert into public.categories (user_id, name, kind, color)
-      values (auth.uid(), v_name, v_kind, case when v_kind = 'income' then '#0d9488' else '#64748b' end)
-      returning id into v_cat;
-    end if;
-    insert into public.transactions (user_id, kind, amount, account_id, category_id, installment_id, tx_date, note)
-    values (auth.uid(), v_kind, v.amount, p_account_id, v_cat, v.id, p_date, 'قسط ' || d.person);
-  end if;
-
-  update public.installments set paid = true, paid_date = p_date where id = v.id;
-
-  if not exists (select 1 from public.installments where debt_id = d.id and not paid)
-     and (select coalesce(sum(amount), 0) from public.installments where debt_id = d.id) >= d.total_amount then
-    update public.debts set settled = true where id = d.id;
-  end if;
-end $$;
+drop trigger if exists rec_ownership on public.recurring;
+create trigger rec_ownership before insert or update on public.recurring
+  for each row execute function public.check_ref_ownership();
+drop trigger if exists chq_ownership on public.cheques;
+create trigger chq_ownership before insert or update on public.cheques
+  for each row execute function public.check_ref_ownership();
